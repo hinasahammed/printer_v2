@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:flutter_pos_printer_platform_image_3/flutter_pos_printer_platform_image_3.dart';
@@ -9,6 +10,8 @@ import 'package:printer_v2/model/printer_model.dart';
 import 'package:printer_v2/providers/providers.dart';
 import 'package:printer_v2/repository/printer_repository.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:image/image.dart' as img;
+import 'package:flutter/services.dart' show rootBundle;
 
 part 'printer_viewmodel.g.dart';
 
@@ -26,6 +29,7 @@ class PrinterState {
     this.port = "9100",
     this.selectedPrinter,
     this.isPrinterEnabled = false,
+    this.lastConnectedPrinter,
   });
   final PrinterType defaultPrinterType;
   final bool isBle;
@@ -39,6 +43,7 @@ class PrinterState {
   final String port;
   final PrinterModel? selectedPrinter;
   final bool isPrinterEnabled;
+  final PrinterModel? lastConnectedPrinter;
 
   PrinterState copyWith({
     PrinterType? defaultPrinterType,
@@ -54,6 +59,7 @@ class PrinterState {
     PrinterModel? selectedPrinter,
     bool clearSelectedPrinter = false,
     bool? isPrinterEnabled,
+    PrinterModel? lastConnectedPrinter,
   }) {
     return PrinterState(
       devices: devices ?? this.devices,
@@ -70,6 +76,7 @@ class PrinterState {
           ? null
           : selectedPrinter ?? this.selectedPrinter,
       isPrinterEnabled: isPrinterEnabled ?? this.isPrinterEnabled,
+      lastConnectedPrinter: lastConnectedPrinter ?? this.lastConnectedPrinter,
     );
   }
 }
@@ -94,13 +101,19 @@ class PrinterViewmodel extends _$PrinterViewmodel {
     return initialState;
   }
 
-  void initialize() {
+  void initialize() async {
     getPrinterStatus();
+    getPrinterDetails();
     if (Platform.isWindows) {
       state = state.copyWith(defaultPrinterType: PrinterType.usb);
     }
 
     _scan();
+
+    // Auto-connect to last connected printer if printer is enabled
+    if (state.isPrinterEnabled && state.lastConnectedPrinter != null) {
+      await _autoConnectLastPrinter();
+    }
 
     _subscriptionBtStatus = PrinterManager.instance.stateBluetooth.listen((
       status,
@@ -147,6 +160,29 @@ class PrinterViewmodel extends _$PrinterViewmodel {
         }
       }
     });
+  }
+
+  Future<void> _autoConnectLastPrinter() async {
+    final lastPrinter = state.lastConnectedPrinter;
+    if (lastPrinter == null) return;
+
+    log('Auto-connecting to last printer: ${lastPrinter.deviceName}');
+
+    // Set the selected printer
+    state = state.copyWith(selectedPrinter: lastPrinter);
+
+    // Wait a bit for the device to be ready
+    await Future.delayed(const Duration(milliseconds: 500));
+
+    // Attempt to connect
+    try {
+      await connectDevice();
+      log('Auto-connect successful');
+    } catch (e) {
+      log('Auto-connect failed: $e');
+      // Optionally reset selectedPrinter on failure
+      state = state.copyWith(clearSelectedPrinter: true, isConnected: false);
+    }
   }
 
   final printerManager = PrinterManager.instance;
@@ -215,6 +251,15 @@ class PrinterViewmodel extends _$PrinterViewmodel {
   }
 
   Future printReceiveTest() async {
+    // Auto-connect if printer is enabled but not connected
+    if (state.isPrinterEnabled &&
+        !state.isConnected &&
+        state.lastConnectedPrinter != null) {
+      await _autoConnectLastPrinter();
+      // Wait for connection to establish
+      await Future.delayed(const Duration(milliseconds: 1500));
+    }
+
     List<int> bytes = [];
 
     // Xprinter XP-N160I
@@ -225,10 +270,52 @@ class PrinterViewmodel extends _$PrinterViewmodel {
       'Test Print',
       styles: const PosStyles(align: PosAlign.center),
     );
+    bytes += await _getImageBytes(generator);
+    final List<int> barData = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 4];
+    bytes += generator.barcode(
+      Barcode.upcA(barData),
+      textPos: BarcodeText.below,
+      height: 80,
+    );
     bytes += generator.text('Product 1');
     bytes += generator.text('Product 2');
 
     _printEscPos(bytes, generator);
+  }
+
+  Future<List<int>> _getImageBytes(Generator generator) async {
+    List<int> bytes = [];
+
+    try {
+      // Method 1: Load from assets
+      final ByteData data = await rootBundle.load(
+        'assets/images/barcode-scan.png',
+      );
+      final Uint8List imageBytes = data.buffer.asUint8List();
+
+      // Decode image
+      final img.Image? image = img.decodeImage(imageBytes);
+
+      if (image != null) {
+        // Resize image to fit printer width (80mm = ~500 pixels)
+        // Adjust width based on your needs (384, 500, or 576 pixels for 80mm paper)
+        final img.Image resized = img.copyResize(
+          image,
+          width: 384,
+          height: 220,
+        );
+
+        // Convert to black and white for better thermal printing
+        final img.Image grayscale = img.grayscale(resized);
+
+        // Print image (centered)
+        bytes += generator.image(grayscale, align: PosAlign.center);
+      }
+    } catch (e) {
+      log('Error loading image: $e');
+    }
+
+    return bytes;
   }
 
   /// print ticket
@@ -281,7 +368,7 @@ class PrinterViewmodel extends _$PrinterViewmodel {
         printerManager.send(type: printer.typePrinter, bytes: bytes);
         state = state.copyWith(pendingTasks: []);
 
-        // ADD THIS: Disconnect after a short delay to allow print to complete
+        // Disconnect after a short delay to allow print to complete
         Future.delayed(const Duration(seconds: 2), () {
           printerManager.disconnect(type: printer.typePrinter);
         });
@@ -289,14 +376,14 @@ class PrinterViewmodel extends _$PrinterViewmodel {
     } else {
       printerManager.send(type: printer.typePrinter, bytes: bytes);
 
-      // ADD THIS: Disconnect after printing
+      // Disconnect after printing
       Future.delayed(const Duration(milliseconds: 2000), () {
         printerManager.disconnect(type: printer.typePrinter);
       });
     }
   }
 
-  void connectDevice() async {
+  Future<void> connectDevice() async {
     state = state.copyWith(isConnected: false);
     if (state.selectedPrinter == null) {
       return;
@@ -333,6 +420,7 @@ class PrinterViewmodel extends _$PrinterViewmodel {
         state = state.copyWith(isConnected: true);
         break;
     }
+    storePrinterDetails();
   }
 
   void disConnectPrinter(PrinterType type) {
@@ -351,7 +439,7 @@ class PrinterViewmodel extends _$PrinterViewmodel {
   }
 
   void setBluetoothSetup(bool value) {
-    state.copyWith(
+    state = state.copyWith(
       isBle: value,
       isConnected: false,
       clearSelectedPrinter: true,
@@ -391,5 +479,15 @@ class PrinterViewmodel extends _$PrinterViewmodel {
 
   void changeReconnect(bool value) {
     state = state.copyWith(reconnect: value);
+  }
+
+  void getPrinterDetails() {
+    final result = _repository.getPrinterData();
+    if (result.isNotEmpty) {
+      log(result);
+      state = state.copyWith(
+        lastConnectedPrinter: PrinterModel.fromJson(jsonDecode(result)),
+      );
+    }
   }
 }
